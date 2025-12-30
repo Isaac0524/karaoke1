@@ -35,7 +35,7 @@ return [
         ],
     ],
     'openai' => [
-    'api_key' => env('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'),
-],
+        'api_key' => env('OPENAI_API_KEY'),
+    ],
 
 ];

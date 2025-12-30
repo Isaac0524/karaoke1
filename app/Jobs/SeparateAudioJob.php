@@ -39,38 +39,83 @@ class SeparateAudioJob implements ShouldQueue
             $this->recording->update(['status' => 'separating']);
 
             $inputPath = Storage::path($this->recording->original_file_path);
-            $outputDir = Storage::path('audio/separated');
+            $outputDir = Storage::path('audio/separated/' . $this->recording->id);
 
             // Créer le répertoire de sortie s'il n'existe pas
             if (!file_exists($outputDir)) {
                 mkdir($outputDir, 0755, true);
             }
 
-            // Commande Demucs pour séparer l'audio
-            $process = new Process([
-                'python3',
-                '-m',
-                'demucs',
-                '--two-stems=vocals',
-                '-o',
-                $outputDir,
-                $inputPath
-            ]);
+            // Créer un script Python temporaire
+            $pythonScript = $outputDir . '/separate.py';
+            $vocalsPath = $outputDir . '/vocals.wav';
+            $instrumentalPath = $outputDir . '/no_vocals.wav';
 
-            $process->setTimeout(3600);
-            $process->run();
+            $pythonCode = <<<PYTHON
+import os
+os.environ['CUDA_VISIBLE_DEVICES'] = ''  # Forcer CPU
+import torch
+torch.set_num_threads(2)
+import torchaudio
 
-            if (!$process->isSuccessful()) {
-                throw new ProcessFailedException($process);
+# Vérifier FFmpeg
+try:
+    torchaudio.set_audio_backend('ffmpeg')
+    print('Backend FFmpeg activé')
+except Exception as e:
+    print(f'Attention: FFmpeg backend pas disponible: {e}')
+
+from demucs import pretrained
+from demucs.apply import apply_model
+
+# Charger le modèle
+model = pretrained.get_model('htdemucs')
+print(f'Modèle chargé: {model}')
+
+# Charger l'audio
+waveform, sr = torchaudio.load('{$inputPath}')
+print(f'Audio chargé: {waveform.shape}, sr={sr}')
+
+# Séparer avec Demucs
+sources = apply_model(model, waveform[None], shifts=0, split=True, overlap=0.25)
+print(f'Sources séparées: {sources.shape}')
+
+# Vocaux = 4ème source (no_vocals, drums, bass, vocals)
+vocals = sources[0, 3]  # vocals
+no_vocals = sources[0, 0]  # no_vocals
+
+# Sauvegarder avec torchaudio
+torchaudio.save('{$vocalsPath}', vocals.cpu(), sr, format='wav')
+print(f'Vocaux sauvegardés: {$vocalsPath}')
+torchaudio.save('{$instrumentalPath}', no_vocals.cpu(), sr, format='wav')
+print(f'Instrumental sauvegardé: {$instrumentalPath}')
+print('Séparation terminée avec succès!')
+PYTHON;
+
+            file_put_contents($pythonScript, $pythonCode);
+            
+            // Exécuter le script Python
+            $command = sprintf(
+                'cd %s && CFG_FORCE_WANDB=0 python3 %s 2>&1',
+                escapeshellarg($outputDir),
+                escapeshellarg('separate.py')
+            );
+            
+            Log::info("Running Demucs separation: {$command}");
+            
+            $output = shell_exec($command);
+            Log::info("Demucs output: {$output}");
+            
+            // Nettoyer le script temporaire
+            if (file_exists($pythonScript)) {
+                unlink($pythonScript);
             }
-
-            // Demucs crée un dossier avec le nom du modèle et du fichier
-            $fileName = pathinfo($this->recording->original_file_path, PATHINFO_FILENAME);
-            $demucsOutputDir = $outputDir . '/htdemucs/' . $fileName;
-
-            $vocalsPath = $demucsOutputDir . '/vocals.wav';
-            $instrumentalPath = $demucsOutputDir . '/no_vocals.wav';
-
+            
+            // Vérifier que les fichiers ont été créés
+            if (!file_exists($vocalsPath) || !file_exists($instrumentalPath)) {
+                throw new \Exception('Demucs separation failed. Files not created. Output: ' . $output);
+            }
+            
             // Déplacer les fichiers vers le storage Laravel
             $vocalsStoragePath = 'audio/separated/' . $this->recording->id . '_vocals.wav';
             $instrumentalStoragePath = 'audio/separated/' . $this->recording->id . '_instrumental.wav';
@@ -79,7 +124,7 @@ class SeparateAudioJob implements ShouldQueue
             Storage::put($instrumentalStoragePath, file_get_contents($instrumentalPath));
 
             // Nettoyer les fichiers temporaires
-            $this->deleteDirectory($outputDir . '/htdemucs');
+            $this->deleteDirectory($outputDir);
 
             $this->recording->update([
                 'vocals_file_path' => $vocalsStoragePath,

@@ -38,29 +38,42 @@ class TranscribeAudioJob implements ShouldQueue
             $this->recording->update(['status' => 'transcribing']);
 
             $filePath = Storage::path($this->recording->original_file_path);
+            $outputDir = storage_path('app/transcriptions/' . $this->recording->id);
             
-            // Transcription avec timestamps détaillés via OpenAI Whisper
-            $response = Http::withHeaders([
-                'Authorization' => 'Bearer ' . config('services.openai.api_key'),
-            ])
-            ->attach('file', file_get_contents($filePath), basename($filePath))
-            ->post('https://api.openai.com/v1/audio/transcriptions', [
-                'model' => 'whisper-1',
-                'language' => 'fr',
-                'response_format' => 'verbose_json',
-                'timestamp_granularities[]' => 'word',
-            ]);
-
-            if ($response->failed()) {
-                throw new \Exception('Transcription failed: ' . $response->body());
+            // Create output directory
+            if (!is_dir($outputDir)) {
+                mkdir($outputDir, 0755, true);
             }
-
-            $data = $response->json();
+            
+            // Transcription locale avec Whisper (modèle tiny pour CPU + options optimisées)
+            $command = sprintf(
+                'timeout 600 python3 -m whisper %s --model tiny --language French --output_format json --output_dir %s --word_timestamps True --fp16 False --device cpu --threads 2 2>&1',
+                escapeshellarg($filePath),
+                escapeshellarg($outputDir)
+            );
+            
+            Log::info("Running local Whisper: {$command}");
+            
+            $output = shell_exec($command);
+            Log::info("Whisper output: {$output}");
+            
+            // Chercher le fichier JSON généré
+            $jsonPath = $outputDir . '/' . pathinfo($filePath, PATHINFO_FILENAME) . '.json';
+            
+            if (!file_exists($jsonPath)) {
+                throw new \Exception('Whisper transcription file not found. Output: ' . $output);
+            }
+            
+            $data = json_decode(file_get_contents($jsonPath), true);
+            
+            if (json_last_error() !== JSON_ERROR_NONE) {
+                throw new \Exception('Invalid JSON from Whisper: ' . json_last_error_msg());
+            }
             
             // Extraire le texte simple
-            $lyrics = $data['text'];
+            $lyrics = $data['text'] ?? '';
             
-            // Transformer en format avec timestamps par ligne (phrase)
+            // Transformer en format avec timestamps par segment
             $linesWithTimestamps = $this->extractLinesWithTimestamps($data);
             
             $this->recording->update([
@@ -68,6 +81,9 @@ class TranscribeAudioJob implements ShouldQueue
                 'lyrics_with_timestamps' => $linesWithTimestamps,
                 'current_line_index' => 0,
             ]);
+
+            // Cleanup temp files
+            $this->cleanupTempFiles($outputDir, pathinfo($filePath, PATHINFO_FILENAME));
 
             Log::info("Transcription completed for recording {$this->recording->id}");
 
@@ -78,6 +94,20 @@ class TranscribeAudioJob implements ShouldQueue
                 'error_message' => $e->getMessage()
             ]);
             throw $e;
+        }
+    }
+    
+    /**
+     * Nettoyer les fichiers temporaires générés par Whisper
+     */
+    private function cleanupTempFiles(string $outputDir, string $baseName): void
+    {
+        $extensions = ['txt', 'vtt', 'srt', 'tsv'];
+        foreach ($extensions as $ext) {
+            $file = $outputDir . '/' . $baseName . '.' . $ext;
+            if (file_exists($file)) {
+                unlink($file);
+            }
         }
     }
 
